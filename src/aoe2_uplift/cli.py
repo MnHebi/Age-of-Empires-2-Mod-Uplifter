@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from aoe2_uplift import (__version__, gfxrepack, jsondata, migration, refs,
-                         resources, reports, spaces, verify, widgetui)
+                         resources, reports, scenario_uplift, spaces, verify,
+                         widgetui)
 from aoe2_uplift.dataset import Dataset
 from aoe2_uplift.plan import Plan
 from aoe2_uplift.uplift import (UpliftContext, build, patch_additions,
@@ -292,6 +293,23 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             'skipped': payload.skipped,
             'problems': payload.problems,
         }
+        if not getattr(args, 'no_uplift_scenarios', False):
+            scen_maps = scenario_uplift.ScenarioMaps.from_report_dict(report_document)
+            try:
+                scen_report = scenario_uplift.uplift_embedded_in_dir(out_dir, scen_maps)
+            except scenario_uplift.ScenarioParserUnavailable as error:
+                print()
+                print(f'WARNING: carried scenarios/campaigns were NOT uplifted: {error}')
+                report_document['scenarios_uplifted'] = {
+                    'status': 'skipped_missing_parser',
+                    'error': str(error),
+                }
+            else:
+                if scen_report is not None:
+                    print()
+                    print('embedded scenarios/campaigns uplifted:')
+                    print(scen_report.summary())
+                    report_document['scenarios_uplifted'] = scen_report.to_dict()
 
     if args.side_data != 'none':
         print()
@@ -655,6 +673,40 @@ def _cmd_repack_gfx(args: argparse.Namespace) -> int:
     return 0 if report.ok else 2
 
 
+def _cmd_uplift_scenarios(args: argparse.Namespace) -> int:
+    try:
+        maps = scenario_uplift.ScenarioMaps.from_report(args.report)
+    except (FileNotFoundError, json.JSONDecodeError, KeyError) as error:
+        print(f'error: cannot load uplift report {args.report}: {error}',
+              file=sys.stderr)
+        return 3
+    try:
+        report = scenario_uplift.uplift_path(
+            args.source,
+            args.out,
+            maps,
+            force=args.force,
+            mod_title=args.mod_title,
+            mod_version=args.mod_version,
+            mod_author=args.mod_author,
+            mod_description=args.mod_description,
+            report_out=args.report_out,
+            verify_read_back=not args.no_read_back,
+        )
+    except (
+        FileExistsError,
+        FileNotFoundError,
+        ValueError,
+        scenario_uplift.ScenarioParserUnavailable,
+    ) as error:
+        print(f'error: {error}', file=sys.stderr)
+        return 3
+    print(report.summary())
+    if not report.all_read_back_ok or report.total_dropped_refs:
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='aoe2-uplift',
@@ -737,6 +789,9 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument('--no-carry-resources', action='store_true',
                        help='do not copy the source mod\'s files outside the '
                             'DAT folder (strings, history, widgetui)')
+    apply.add_argument('--no-uplift-scenarios', action='store_true',
+                       help='do not rewrite carried .aoe2scenario/.aoe2campaign '
+                            'files with the uplift ID maps')
     apply.add_argument('--no-neutralise-civ-refs', action='store_true',
                        help='leave patch-inherited technologies pointing at '
                             'civilizations the mod does not have')
@@ -868,6 +923,35 @@ def build_parser() -> argparse.ArgumentParser:
         '--report-out',
         help='path for the JSON repack report (default: beside --out)')
     repack_gfx.set_defaults(func=_cmd_repack_gfx)
+
+    uplift_scen = subparsers.add_parser(
+        'uplift-scenarios',
+        help='remap .aoe2scenario / .aoe2campaign files (or a campaign mod '
+             'folder) using an uplift-report.json')
+    uplift_scen.add_argument(
+        'source',
+        help='path to a .aoe2scenario file, .aoe2campaign file, or mod folder')
+    uplift_scen.add_argument(
+        '-o', '--out', required=True,
+        help='output file or directory (isolated; source is never modified)')
+    uplift_scen.add_argument(
+        '--report', required=True,
+        help='uplift-report.json (or build/reports folder containing it) from '
+             'aoe2-uplift apply')
+    uplift_scen.add_argument(
+        '-f', '--force', action='store_true',
+        help='overwrite an existing output file or non-empty directory')
+    uplift_scen.add_argument('--mod-title', help='Title for output info.json')
+    uplift_scen.add_argument('--mod-version', help='Version suffix for output Title')
+    uplift_scen.add_argument('--mod-author', help='Author for output info.json')
+    uplift_scen.add_argument('--mod-description', help='Description for output info.json')
+    uplift_scen.add_argument(
+        '--report-out',
+        help='path for scenario-uplift-report.json (default: beside --out)')
+    uplift_scen.add_argument(
+        '--no-read-back', action='store_true',
+        help='skip re-parsing each written scenario/campaign to verify read-back')
+    uplift_scen.set_defaults(func=_cmd_uplift_scenarios)
     return parser
 
 

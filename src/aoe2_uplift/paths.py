@@ -91,6 +91,18 @@ def game_dat_dir() -> Path:
     return game_install_dir() / _DAT_SUFFIX
 
 
+def _mod_entry_count(mods_path: Path) -> int:
+    total = 0
+    for sub in ('local', 'subscribed'):
+        folder = mods_path / sub
+        if _safe_is_dir(folder):
+            try:
+                total += sum(1 for _ in folder.iterdir())
+            except OSError:
+                pass
+    return total
+
+
 def mods_dir() -> Path:
     """Locate the user's AoE2:DE ``<steam-profile>/mods`` directory."""
     override = os.environ.get('AOE2_MODS_DIR')
@@ -102,12 +114,18 @@ def mods_dir() -> Path:
             children = list(base.iterdir())
         except OSError:
             children = []
-        profiles = sorted(
+        profiles = [
             child for child in children
             if _safe_is_dir(child) and child.name.isdigit()
             and _safe_is_dir(child / 'mods')
-        )
+        ]
         if profiles:
+            # Prefer non-'0' Steam profiles that actually contain mods; '0' is
+            # AoE2:DE's empty offline placeholder profile.
+            profiles.sort(
+                key=lambda p: (p.name != '0', _mod_entry_count(p / 'mods'), p.name),
+                reverse=True,
+            )
             return profiles[0] / 'mods'
     return base / 'mods'
 

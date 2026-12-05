@@ -1,0 +1,4 @@
+# Optional dependency required for binary .aoe2scenario / .aoe2campaign uplifting
+# (`aoe2-uplift uplift-scenarios`). Core DAT/side-data/graphics uplifting uses
+# only the Python standard library and the vendored genieutils reader/writer.
+AoE2ScenarioParser>=0.9.9

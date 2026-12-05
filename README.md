@@ -91,6 +91,10 @@ py -3.12 tools/uplift.py verify "<data dir>"
 
 # repack companion SD/UHD graphics mods with clean widgetui materials
 py -3.12 tools/uplift.py repack-gfx --game "<new game data>" --materials-mode merged -o out-gfx
+
+# uplift a standalone .aoe2scenario, .aoe2campaign, or campaign mod folder
+# using the ID maps emitted by `apply` (requires `pip install AoE2ScenarioParser`)
+py -3.12 tools/uplift.py uplift-scenarios "<campaign mod or scenario>" -o out-campaign --report out.reports/uplift-report.json
 ```
 
 Tools and tests auto-discover local AoE2:DE installs, Steam mod folders, and
@@ -583,7 +587,9 @@ src/aoe2_uplift/
   atlas.py            custom mod atlas builder (DDS)
   widgetui.py         the GUI merge (`merged` / `modded` modes) and standalone GUI mod
   gfxrepack.py        companion SD/UHD graphics mod repacker & validator
+  campaign.py         lossless .aoe2campaign (2.00 / 1.00) unpacker & repacker
   scenario.py         reads .aoe2scenario/.aoe2campaign (terrain evidence)
+  scenario_uplift.py  remaps units, triggers, options & terrains in scenarios/campaigns
   triage.py           read-only measurement of candidate mods
   reports.py          where a build's diagnostics go (beside the mod)
   verify.py           structural & cross-civ unit-type checks
