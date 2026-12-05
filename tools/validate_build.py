@@ -536,6 +536,16 @@ def main() -> int:
         gate.check('dat/unit-types/one', 'NOTE',
                    f'slot {entry["slot"]}: {parts}')
 
+    gate.check('dat/negative-restrictions',
+               'PASS' if not report.negative_restrictions else 'FAIL',
+               f'{len(report.negative_restrictions)} non-Animated unit slot(s) '
+               f'with terrain_restriction < 0')
+    for entry in report.negative_restrictions[:8]:
+        gate.check('dat/negative-restrictions/one', 'NOTE',
+                   f'slot {entry["slot"]} ({entry["example_name"]!r}, '
+                   f'type={entry["type"]}): tr={entry["terrain_restriction"]} '
+                   f'x{entry["civ_count"]}')
+
     gate.check('dat/civ-effects', 'PASS' if not report.civ_effects else 'FAIL',
                f'{len(report.civ_effects)} civilizations whose tech tree or '
                f'team bonus is missing or degenerate')
@@ -999,9 +1009,24 @@ def main() -> int:
                     source_row = (getattr(source_unit, 'terrain_restriction', None)
                                   if source_unit is not None else None)
                     if source_row == -1:
-                        # Sentinel: the source puts no restriction on this
-                        # record, so there is nothing to translate.
-                        buckets['not_applicable'].add((civ_index, index))
+                        if getattr(unit, 'type', None) in \
+                                verify.NEGATIVE_RESTRICTION_ALLOWED_TYPES:
+                            # Vanilla DE only allows terrain_restriction = -1
+                            # on Animated trail sprites (type=20).
+                            buckets['not_applicable'].add((civ_index, index))
+                            continue
+                        # Non-Animated units (e.g. type=80 dummy buildings)
+                        # crash AoE2:DE at AoE2DE_s+0x14eb06c when tr=-1; the
+                        # uplift normalises them to row 0 (All).
+                        if unit.terrain_restriction == 0:
+                            buckets['resolved_by_translation'].add(
+                                (civ_index, index))
+                            continue
+                        buckets['outstanding_translation'].add(
+                            (civ_index, index))
+                        wrong.append((unit.name, unit.terrain_restriction,
+                                      'source row -1 on non-Animated unit '
+                                      'must be normalised to 0 (All)'))
                         continue
                     entry = resolved.get(source_row)
                     if entry is None or entry['resolution'] == 'unresolved':

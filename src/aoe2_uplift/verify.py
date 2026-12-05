@@ -17,6 +17,15 @@ from aoe2_uplift import refs, spaces
 from aoe2_uplift import identity
 
 
+#: Unit types where AoE2:DE permits `terrain_restriction = -1`.
+#: Vanilla VER 8.9 uses `-1` exclusively on `type=20` Animated trail sprites
+#: (`Trail Smoke`, `Trail Smoke (Fire)`, `Trail Poison`, `Trail Rope`).
+#: Other types (in particular `type=80` buildings) hit `AoE2DE_s+0x12512f1`,
+#: which sign-extends `terrain_restriction` and indexes `terrain_restrictions[-1]`
+#: out of bounds without a `< 0` check, crashing at `AoE2DE_s+0x14eb06c`.
+NEGATIVE_RESTRICTION_ALLOWED_TYPES = frozenset({20})
+
+
 @dataclass
 class VerifyReport:
     #: (space, field path prefix) -> out-of-range occurrences.
@@ -40,13 +49,18 @@ class VerifyReport:
     #: `terrain_block.terrains_used_2`. Desynchronised terrain counts crash the
     #: engine when a map renders tiles on carried terrain slots >= terrains_used_2.
     terrain_count_mismatch: str | None = None
+    #: Unit slots with `terrain_restriction < 0` on a `Unit.type` outside
+    #: `NEGATIVE_RESTRICTION_ALLOWED_TYPES`. Crashes modern AoE2:DE when the
+    #: engine indexes `terrain_restrictions[-1]` without bounds checking.
+    negative_restrictions: list[dict] = field(default_factory=list)
     refs_checked: int = 0
 
     @property
     def ok(self) -> bool:
         return (not self.out_of_range and not self.self_index
                 and not self.unit_type_mismatches
-                and self.terrain_count_mismatch is None)
+                and self.terrain_count_mismatch is None
+                and not self.negative_restrictions)
 
     def summary(self, limit: int = 8) -> str:
         lines = [f'references checked: {self.refs_checked}']
@@ -70,6 +84,17 @@ class VerifyReport:
             lines.append(f'terrain count mismatch: {self.terrain_count_mismatch}')
         else:
             lines.append('terrain counts: OK')
+        if self.negative_restrictions:
+            lines.append(
+                f'negative terrain restrictions on non-Animated units: '
+                f'{len(self.negative_restrictions)} slot(s)')
+            for entry in self.negative_restrictions[:limit]:
+                lines.append(
+                    f'  slot {entry["slot"]} ({entry["example_name"]!r}, '
+                    f'type={entry["type"]}): tr={entry["terrain_restriction"]} '
+                    f'x{entry["civ_count"]}')
+        else:
+            lines.append('negative terrain restrictions: OK')
         if not self.out_of_range:
             lines.append('reference ranges: OK')
         else:
@@ -173,6 +198,40 @@ def cross_civ_unit_type_mismatches(dat: DatFile) -> list[dict]:
     return mismatches
 
 
+def negative_terrain_restrictions(dat: DatFile) -> list[dict]:
+    """Find unit slots with `terrain_restriction < 0` on unsafe `Unit.type`s.
+
+    Modern AoE2:DE (`AoE2DE_s+0x12512f1`) indexes `terrain_restrictions[tr]`
+    as a signed int16 without checking `tr >= 0` when building an object's
+    passability layer. Only `type=20` (Animated trail sprites) use `-1` in
+    vanilla VER 8.9; any `type=80` building or other non-Animated unit with
+    `tr < 0` performs an out-of-bounds read before `terrain_restrictions[0]`.
+    """
+    civs = getattr(dat, 'civs', None) or ()
+    by_slot: dict[int, dict] = {}
+    for civ in civs:
+        for slot, unit in enumerate(getattr(civ, 'units', None) or ()):
+            if unit is None:
+                continue
+            row = getattr(unit, 'terrain_restriction', None)
+            unit_type = getattr(unit, 'type', None)
+            if (not isinstance(row, int) or row >= 0
+                    or unit_type in NEGATIVE_RESTRICTION_ALLOWED_TYPES):
+                continue
+            entry = by_slot.get(slot)
+            if entry is None:
+                by_slot[slot] = {
+                    'slot': slot,
+                    'type': unit_type,
+                    'terrain_restriction': row,
+                    'example_name': getattr(unit, 'name', ''),
+                    'civ_count': 1,
+                }
+            else:
+                entry['civ_count'] += 1
+    return [by_slot[slot] for slot in sorted(by_slot)]
+
+
 def _field_key(path: str) -> str:
     """Collapse an indexed path to `container.field` for readable grouping."""
     parts = re.sub(r'\[\d+\]', '', path).split('.')
@@ -213,6 +272,7 @@ def verify_dat(dat: DatFile, *, collect_examples: int = 3) -> VerifyReport:
             report.self_index[space_name] = bad
     report.civ_effects = civ_effect_indexes(dat)
     report.unit_type_mismatches = cross_civ_unit_type_mismatches(dat)
+    report.negative_restrictions = negative_terrain_restrictions(dat)
     restrictions = getattr(dat, 'terrain_restrictions', None) or ()
     terrain_block = getattr(dat, 'terrain_block', None)
     if restrictions and terrain_block is not None and hasattr(terrain_block, 'terrains_used_2'):

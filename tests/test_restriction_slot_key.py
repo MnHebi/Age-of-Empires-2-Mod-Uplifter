@@ -22,16 +22,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
 import aoe2_uplift  # noqa: E402,F401
-from aoe2_uplift.uplift import resolve_restriction_references  # noqa: E402
+from aoe2_uplift import verify  # noqa: E402
+from aoe2_uplift.uplift import (  # noqa: E402
+    normalise_negative_restrictions,
+    resolve_restriction_references,
+)
 
 TRANSLATION = {'restrictions': [{'source_restriction': 15,
                                  'resolution': 'equivalent_destination',
                                  'destination_restriction': 3}]}
 
 
-def unit(name: str, identifier: int, row: int) -> SimpleNamespace:
+def unit(name: str, identifier: int, row: int,
+         unit_type: int = 80) -> SimpleNamespace:
     return SimpleNamespace(name=name, id=identifier, copy_id=identifier,
-                           terrain_restriction=row)
+                           type=unit_type, terrain_restriction=row)
 
 
 def dat_with(*units: object) -> SimpleNamespace:
@@ -67,6 +72,54 @@ class OwnershipKeyTest(unittest.TestCase):
         dat = dat_with(other)
         resolve_restriction_references(dat, frozenset({(0, 0)}), TRANSLATION)
         self.assertEqual(other.terrain_restriction, 20)
+
+    def test_negative_restriction_on_building_is_normalised_to_zero(self):
+        refund = unit('Judean Sea Tower Refund', 0, -1, unit_type=80)
+        trail = unit('Trail Smoke', 1, -1, unit_type=20)
+        target_bldg = unit('Target Building', 2, -1, unit_type=80)
+        dat = dat_with(refund, trail, target_bldg)
+        dat.terrain_restrictions = [SimpleNamespace(
+            passable_buildable_dmg_multiplier=[1.0],
+            terrain_pass_graphics=[],
+        )]
+        normalised = normalise_negative_restrictions(
+            dat, frozenset({(0, 0), (0, 1)}))
+        self.assertEqual(refund.terrain_restriction, 0)
+        self.assertEqual(trail.terrain_restriction, -1)
+        self.assertEqual(target_bldg.terrain_restriction, -1)
+        self.assertEqual(len(normalised), 1)
+        self.assertEqual(normalised[0]['slot'], 0)
+        self.assertEqual(normalised[0]['destination_restriction'], 0)
+
+    def test_verify_flags_negative_restriction_on_non_animated_unit(self):
+        bad = SimpleNamespace(
+            civs=[SimpleNamespace(units=[
+                unit('Judean Sea Tower Refund', 0, -1, unit_type=80),
+                unit('Trail Smoke', 1, -1, unit_type=20),
+            ])],
+            graphics=[], sounds=[], techs=[], effects=[],
+            player_colours=[], unit_headers=[],
+            terrain_restrictions=[],
+            terrain_block=SimpleNamespace(terrains=[], terrains_used_2=0),
+        )
+        report = verify.verify_dat(bad)
+        self.assertFalse(report.ok)
+        self.assertEqual(len(report.negative_restrictions), 1)
+        self.assertEqual(report.negative_restrictions[0]['slot'], 0)
+        self.assertIn('negative terrain restrictions on non-Animated units',
+                      report.summary())
+
+        good = SimpleNamespace(
+            civs=[SimpleNamespace(units=[
+                unit('Judean Sea Tower Refund', 0, 0, unit_type=80),
+                unit('Trail Smoke', 1, -1, unit_type=20),
+            ])],
+            graphics=[], sounds=[], techs=[], effects=[],
+            player_colours=[], unit_headers=[],
+            terrain_restrictions=[],
+            terrain_block=SimpleNamespace(terrains=[], terrains_used_2=0),
+        )
+        self.assertTrue(verify.verify_dat(good).ok)
 
 
 if __name__ == '__main__':

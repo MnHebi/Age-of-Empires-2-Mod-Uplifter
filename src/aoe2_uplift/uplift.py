@@ -93,6 +93,10 @@ class UpliftReport:
     raw_owned_terrains_carried: list[dict] = field(default_factory=list)
     #: Restriction references resolved by identity or by a generated row.
     restriction_references_resolved: list[dict] = field(default_factory=list)
+    #: Non-Animated mod-owned units whose `terrain_restriction < 0` was
+    #: normalised to row `0` (All) to prevent AoE2:DE out-of-bounds reads on
+    #: `terrain_restrictions[-1]` (measured at `AoE2DE_s+0x14eb06c`).
+    negative_restrictions_normalised: list[dict] = field(default_factory=list)
     #: Behaviour given to the carried RaW terrains in every restriction row:
     #: the source value for rows the mod has a counterpart for, the manifest's
     #: calibrated proxy or composite policy for rows only the patch has.
@@ -133,6 +137,10 @@ class UpliftReport:
         if self.civ_refs_neutralised:
             lines.append(f'foreign civ references neutralised: '
                          f'{len(self.civ_refs_neutralised)}')
+        if self.negative_restrictions_normalised:
+            lines.append(
+                f'negative terrain restrictions normalised to 0 (All): '
+                f'{len(self.negative_restrictions_normalised)} slot(s)')
         if self.worker_tasks_inherited.get('rows'):
             inherited = self.worker_tasks_inherited
             lines.append(
@@ -886,6 +894,12 @@ def build(context: UpliftContext, plan: Plan, *,
         # counterpart for inherits it.
         report.raw_owned_terrain_behavior = widen_restriction_coverage(
             dat, context.source.dat, translation, generated_rows)
+    if (terrain_migration != 'off-for-historical-reproduction'
+            and restriction_ownership != 'historical-equality-reproduction'):
+        report.negative_restrictions_normalised = (
+            normalise_negative_restrictions(
+                dat, raw_owned_records(report.unit_ownership))
+        )
     # A civilization that came from the mod is a root, but the unit table it
     # carries is not: those tables are the patch's own with the mod's entries
     # placed on top, and only the placed entries are in `roots` above.
@@ -2058,6 +2072,49 @@ def resolve_restriction_references(dat: DatFile, ownership: frozenset,
                              'row_kind': ('equivalent_destination'
                                           if row in renumbered else 'generated')})
     return resolved
+
+
+def normalise_negative_restrictions(dat: DatFile,
+                                    ownership: frozenset) -> list[dict]:
+    """Replace `terrain_restriction < 0` with `0` (All) on non-Animated mod units.
+
+    Modern AoE2:DE (`AoE2DE_s+0x12512f1`) indexes `terrain_restrictions[tr]`
+    without a `< 0` bounds check when creating an object's passability grid.
+    Legacy mods (such as Rome at War's 179 `type=80`, `hp=-1000` dummy
+    spawner/trigger/refund buildings) used `terrain_restriction = -1` to mean
+    unrestricted. Row `0` (`All`: every terrain multiplier 1.0, no pass
+    graphics) has the same unrestricted semantics while staying in bounds.
+    `type=20` Animated trail sprites are left alone because vanilla DE uses `-1`
+    for them; target-owned records are never modified.
+    """
+    from .verify import NEGATIVE_RESTRICTION_ALLOWED_TYPES
+
+    if not getattr(dat, 'terrain_restrictions', None):
+        return []
+    by_slot: dict[int, dict] = {}
+    for civ_index, civ in enumerate(dat.civs):
+        for slot, unit in enumerate(civ.units):
+            if unit is None or (civ_index, slot) not in ownership:
+                continue
+            row = getattr(unit, 'terrain_restriction', None)
+            unit_type = getattr(unit, 'type', None)
+            if (not isinstance(row, int) or row >= 0
+                    or unit_type in NEGATIVE_RESTRICTION_ALLOWED_TYPES):
+                continue
+            unit.terrain_restriction = 0
+            entry = by_slot.get(slot)
+            if entry is None:
+                by_slot[slot] = {
+                    'slot': slot,
+                    'unit': getattr(unit, 'name', ''),
+                    'type': unit_type,
+                    'source_restriction': row,
+                    'destination_restriction': 0,
+                    'civ_count': 1,
+                }
+            else:
+                entry['civ_count'] += 1
+    return [by_slot[slot] for slot in sorted(by_slot)]
 
 
 def _enforce_self_index(dat: DatFile) -> int:

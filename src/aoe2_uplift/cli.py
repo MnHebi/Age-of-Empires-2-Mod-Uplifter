@@ -223,6 +223,8 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             'raw_owned_terrain_behavior': report.raw_owned_terrain_behavior,
             'restriction_references_resolved':
                 report.restriction_references_resolved,
+            'negative_restrictions_normalised':
+                report.negative_restrictions_normalised,
             'unit_ownership': report.unit_ownership,
             'terrain_migration': report.terrain_migration,
             'restriction_ownership': report.restriction_ownership,
@@ -238,11 +240,13 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             'self_index': {space: indices[:50]
                            for space, indices in checks.self_index.items()},
             'unit_type_mismatches': checks.unit_type_mismatches[:50],
+            'negative_restrictions': checks.negative_restrictions[:50],
         },
         'read_back': {
             'ok': recheck.ok,
             'refs_checked': recheck.refs_checked,
             'unit_type_mismatches': len(recheck.unit_type_mismatches),
+            'negative_restrictions': len(recheck.negative_restrictions),
         },
         'content_kept': {
             'ok': kept.total == 0,
