@@ -800,6 +800,54 @@ class ModdedMaterialsDeltaTest(unittest.TestCase):
         self.assertEqual(mat['AtlasRef'], 'ingameicons')
         self.assertEqual(mat['TextureRef'], 'IconsMenuTechtreeCelts')
 
+    def test_unshipped_legacy_global_texture_and_material_are_pruned(self):
+        root = scratch_folder(self)
+        game = root / 'game'
+        target_dat = game / 'resources' / '_common' / 'dat'
+        target_dat.mkdir(parents=True)
+        base_dir = game / 'widgetui'
+        base_dir.mkdir(parents=True)
+        mod = root / 'mod'
+        (mod / 'widgetui' / 'textures').mkdir(parents=True)
+        (mod / 'widgetui' / 'textures' / 'shipped.png').write_bytes(b'PNG')
+
+        base = {
+            'GlobalTextures': [
+                {'TextureDef': {'Name': 'BaseOnly',
+                                'FileName': 'textures/packaged_by_game.png'}},
+            ],
+            'AtlasTextures': [],
+            'Materials': [
+                {'MaterialDef': {'Name': 'BaseMat', 'Type': 'Texture',
+                                 'TextureRef': 'BaseOnly'}},
+            ],
+        }
+        merged = copy.deepcopy(base)
+        merged['GlobalTextures'].extend([
+            {'TextureDef': {'Name': 'ModShipped',
+                            'FileName': 'textures/shipped.png'}},
+            {'TextureDef': {'Name': 'RedBullWololoElReinadoIcon',
+                            'FileName': 'textures/menu/icons/RedBullWololoElReinadoIcon.png'}},
+        ])
+        merged['Materials'].extend([
+            {'MaterialDef': {'Name': 'ModShippedMat', 'Type': 'Texture',
+                             'TextureRef': 'ModShipped'}},
+            {'MaterialDef': {'Name': 'RedBullWololoElReinadoIcon',
+                             'Type': 'Texture',
+                             'TextureRef': 'RedBullWololoElReinadoIcon'}},
+        ])
+
+        pruned, notes = widgetui.prune_unshipped_global_textures(
+            base, merged, [mod], base_dir)
+        self.assertEqual(pruned, 1)
+        self.assertTrue(any('RedBullWololoElReinadoIcon' in n for n in notes))
+        self.assertEqual(
+            [g['TextureDef']['Name'] for g in merged['GlobalTextures']],
+            ['BaseOnly', 'ModShipped'])
+        self.assertEqual(
+            [m['MaterialDef']['Name'] for m in merged['Materials']],
+            ['BaseMat', 'ModShippedMat'])
+
 
 if __name__ == '__main__':
     raise unittest.main(verbosity=2)

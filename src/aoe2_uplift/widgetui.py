@@ -137,7 +137,9 @@ def _texture_shipped(file_name: object, overlay_dirs: list[Path],
     if not isinstance(file_name, str) or not file_name:
         return False
     relative = file_name.replace('\\', '/').lstrip('/')
-    roots = [base_dir] + [directory / 'widgetui' for directory in overlay_dirs]
+    roots = [base_dir, base_dir.parent]
+    for directory in overlay_dirs:
+        roots.extend((directory / 'widgetui', directory))
     return any((root / relative).is_file() for root in roots)
 
 
@@ -181,6 +183,88 @@ def restore_missing_texture_files(base: dict, merged: dict,
             examples.append(f'{definition.get("Name")}: {file_name} -> '
                             f'{original.get("FileName")}')
     return restored, examples
+
+
+def prune_unshipped_global_textures(base: dict, merged: dict,
+                                    overlay_dirs: list[Path],
+                                    base_dir: Path) -> tuple[int, list[str]]:
+    """Drop stale mod-only `GlobalTextures` whose file nothing ships.
+
+    A mod's `materials.json` is cloned from an older game patch and can carry
+    promotional or retired base-game textures the current game has since
+    removed (e.g. `RedBullWololoElReinadoIcon`). When neither the current game
+    declares the texture/file nor any mod in the stack ships the file on disk,
+    keeping it only leaves an unresolvable texture entry in the merged output.
+    Mod-only `Materials` entries whose `TextureRef` points to a pruned texture
+    are dropped alongside it.
+    """
+    base_global_names: set[str] = set()
+    base_filenames: set[str] = set()
+    for entry in base.get('GlobalTextures', []):
+        definition = entry.get('TextureDef') if isinstance(entry, dict) else None
+        if not isinstance(definition, dict):
+            continue
+        name = definition.get('Name')
+        if isinstance(name, str) and name:
+            base_global_names.add(name)
+        file_name = definition.get('FileName')
+        if isinstance(file_name, str) and file_name:
+            base_filenames.add(file_name.replace('\\', '/').lstrip('/'))
+    for entry in base.get('AtlasTextures', []):
+        definition = entry.get('AtlasDef') if isinstance(entry, dict) else None
+        if not isinstance(definition, dict):
+            continue
+        for image in definition.get('Textures', []):
+            if not isinstance(image, dict):
+                continue
+            file_name = image.get('FileName')
+            if isinstance(file_name, str) and file_name:
+                base_filenames.add(file_name.replace('\\', '/').lstrip('/'))
+
+    base_material_names: set[str] = set()
+    for entry in base.get('Materials', []):
+        definition = entry.get('MaterialDef') if isinstance(entry, dict) else None
+        if isinstance(definition, dict) and isinstance(definition.get('Name'), str):
+            base_material_names.add(definition['Name'])
+
+    kept_globals: list = []
+    dropped_names: set[str] = set()
+    examples: list[str] = []
+    for entry in merged.get('GlobalTextures', []):
+        definition = entry.get('TextureDef') if isinstance(entry, dict) else None
+        if not isinstance(definition, dict):
+            kept_globals.append(entry)
+            continue
+        name = definition.get('Name')
+        file_name = definition.get('FileName')
+        relative = (file_name.replace('\\', '/').lstrip('/')
+                    if isinstance(file_name, str) else '')
+        if (name in base_global_names
+                or (relative and relative in base_filenames)
+                or _texture_shipped(file_name, overlay_dirs, base_dir)):
+            kept_globals.append(entry)
+            continue
+        if isinstance(name, str) and name:
+            dropped_names.add(name)
+        if len(examples) < 6:
+            examples.append(f'{name}: {file_name}')
+
+    if not dropped_names and len(kept_globals) == len(merged.get('GlobalTextures', [])):
+        return 0, []
+
+    merged['GlobalTextures'] = kept_globals
+    if dropped_names and isinstance(merged.get('Materials'), list):
+        kept_materials: list = []
+        for entry in merged['Materials']:
+            definition = (entry.get('MaterialDef')
+                          if isinstance(entry, dict) else None)
+            if (isinstance(definition, dict)
+                    and definition.get('Name') not in base_material_names
+                    and definition.get('TextureRef') in dropped_names):
+                continue
+            kept_materials.append(entry)
+        merged['Materials'] = kept_materials
+    return len(dropped_names), examples
 
 
 def add_material_aliases(merged: dict) -> int:
@@ -1346,6 +1430,13 @@ def build_ui_layer(target_dir: Path, out_dir: Path,
                     f'materials.json: {repointed} textures the mod names with '
                     f'the wrong file name now point at the file the mod ships '
                     f'({"; ".join(repoint_notes[:3])})')
+            pruned, pruned_notes = prune_unshipped_global_textures(
+                base_document, merged, overlay_dirs, base_dir)
+            if pruned:
+                result.notes.append(
+                    f'materials.json: {pruned} dead mod-only global '
+                    f'texture(s) whose file nothing ships were pruned '
+                    f'({"; ".join(pruned_notes[:3])})')
             if overlay_civs is None:
                 overlay_civs = civilizations_of(overlay_dirs)
             images = collect_mod_images(merged, base_document, overlay_civs,
