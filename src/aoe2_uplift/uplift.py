@@ -1915,6 +1915,14 @@ def widen_restriction_coverage(dat: DatFile, source: DatFile, plan: dict,
                and len(item.terrain_pass_graphics) == expected
                for item in dat.terrain_restrictions), \
         'every restriction row must be widened together'
+    # Keep TerrainBlock.terrains_used_2 synchronised with terrains_used_1 (the
+    # restriction-row width emitted from row 0). Leaving terrains_used_2 at the
+    # pre-widening count (134 vs 137) causes AoE2:DE to crash when a scenario
+    # map places tiles on carried terrain slots 134-136 (measured on Julius
+    # Caesar 2 - Crossing the Rhine).
+    terrain_block = getattr(dat, 'terrain_block', None)
+    if terrain_block is not None and hasattr(terrain_block, 'terrains_used_2'):
+        terrain_block.terrains_used_2 = expected
     return report
 
 

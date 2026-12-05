@@ -36,12 +36,17 @@ class VerifyReport:
     #: (e.g. Gaia EyeCandy `type=10` paired with playable Building `type=80`).
     #: Causes an immediate Scenario Editor crash on load in AoE2:DE.
     unit_type_mismatches: list[dict] = field(default_factory=list)
+    #: Non-empty when `terrains_used_1` (restriction-row width) disagrees with
+    #: `terrain_block.terrains_used_2`. Desynchronised terrain counts crash the
+    #: engine when a map renders tiles on carried terrain slots >= terrains_used_2.
+    terrain_count_mismatch: str | None = None
     refs_checked: int = 0
 
     @property
     def ok(self) -> bool:
         return (not self.out_of_range and not self.self_index
-                and not self.unit_type_mismatches)
+                and not self.unit_type_mismatches
+                and self.terrain_count_mismatch is None)
 
     def summary(self, limit: int = 8) -> str:
         lines = [f'references checked: {self.refs_checked}']
@@ -61,6 +66,10 @@ class VerifyReport:
                 lines.append(f'  slot {entry["slot"]}: {parts}')
         else:
             lines.append('cross-civ unit types: OK')
+        if self.terrain_count_mismatch:
+            lines.append(f'terrain count mismatch: {self.terrain_count_mismatch}')
+        else:
+            lines.append('terrain counts: OK')
         if not self.out_of_range:
             lines.append('reference ranges: OK')
         else:
@@ -204,6 +213,15 @@ def verify_dat(dat: DatFile, *, collect_examples: int = 3) -> VerifyReport:
             report.self_index[space_name] = bad
     report.civ_effects = civ_effect_indexes(dat)
     report.unit_type_mismatches = cross_civ_unit_type_mismatches(dat)
+    restrictions = getattr(dat, 'terrain_restrictions', None) or ()
+    terrain_block = getattr(dat, 'terrain_block', None)
+    if restrictions and terrain_block is not None and hasattr(terrain_block, 'terrains_used_2'):
+        used1 = len(restrictions[0].passable_buildable_dmg_multiplier)
+        used2 = terrain_block.terrains_used_2
+        if used1 != used2:
+            report.terrain_count_mismatch = (
+                f'terrains_used_1 ({used1}) != terrain_block.terrains_used_2 ({used2})'
+            )
     return report
 
 

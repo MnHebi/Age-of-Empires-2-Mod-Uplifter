@@ -1164,6 +1164,12 @@ def main() -> int:
                     or len(built.dat.terrain_pass_graphic_pointers) \
                     != len(built.dat.terrain_restrictions):
                 coverage.append('the pointer runs no longer match the row count')
+            if built.dat.terrain_block.terrains_used_2 != width + extra:
+                coverage.append(
+                    f'terrain_block.terrains_used_2 is '
+                    f'{built.dat.terrain_block.terrains_used_2}, not '
+                    f'{width + extra} (must match terrains_used_1)'
+                )
             for index, item in enumerate(built.dat.terrain_restrictions):
                 if lengths != {width + extra} or graphics != {width + extra}:
                     # The shape is already reported; indexing past a row that

@@ -56,8 +56,10 @@ def plan(proxy_column: int = 2, policy: str = 'behavioral_proxy',
 class WideningTest(unittest.TestCase):
     def test_every_row_is_widened_and_source_rows_take_the_source_value(self):
         # Row 0 is source-backed (source row 0); row 1 is patch-only.
-        dat = SimpleNamespace(terrain_restrictions=[row([0, 1, 1, 0]),
-                                                    row([1, 1, 0, 0])])
+        dat = SimpleNamespace(
+            terrain_restrictions=[row([0, 1, 1, 0]), row([1, 1, 0, 0])],
+            terrain_block=SimpleNamespace(terrains_used_2=4),
+        )
         source = SimpleNamespace(terrain_restrictions=[row([0, 0, 1, 1])])
         report = widen_restriction_coverage(dat, source, plan(),
                                             {0: 0})
@@ -65,6 +67,7 @@ class WideningTest(unittest.TestCase):
                           for item in dat.terrain_restrictions], [5, 5])
         self.assertEqual([len(item.terrain_pass_graphics)
                           for item in dat.terrain_restrictions], [5, 5])
+        self.assertEqual(dat.terrain_block.terrains_used_2, 5)
         # source-backed row: source row 0's value at position 1
         self.assertEqual(dat.terrain_restrictions[0]
                          .passable_buildable_dmg_multiplier[-1], 0)
@@ -109,6 +112,21 @@ class WideningTest(unittest.TestCase):
         self.assertEqual(
             len(dat.terrain_restrictions[0].passable_buildable_dmg_multiplier),
             4)
+
+    def test_verify_flags_desynchronised_terrains_used_2(self):
+        from aoe2_uplift import verify
+
+        dat = SimpleNamespace(
+            civs=[], graphics=[], sounds=[], techs=[], effects=[],
+            player_colours=[], unit_headers=[],
+            terrain_restrictions=[row([0, 1, 1, 0, 1])],
+            terrain_block=SimpleNamespace(terrains=[], terrains_used_2=4),
+        )
+        report = verify.verify_dat(dat)
+        self.assertFalse(report.ok)
+        self.assertIn('terrains_used_1 (5) != terrain_block.terrains_used_2 (4)',
+                      report.terrain_count_mismatch or '')
+        self.assertIn('terrain count mismatch', report.summary())
 
 
 if __name__ == '__main__':
