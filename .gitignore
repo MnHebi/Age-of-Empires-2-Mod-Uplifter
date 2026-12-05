@@ -1,0 +1,13 @@
+# Scratch space: DAT round-trip artefacts, uplift outputs, test scratch dirs.
+data/
+
+# Generated test mod folders (build artefacts, not sources).
+test-mods/
+
+__pycache__/
+*.pyc
+
+# Editor and OS noise
+.vs/
+.idea/
+Thumbs.db
