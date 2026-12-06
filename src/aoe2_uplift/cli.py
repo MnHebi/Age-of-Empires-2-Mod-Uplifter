@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 from aoe2_uplift import (__version__, gfxrepack, jsondata, migration, refs,
-                         resources, reports, scenario_uplift, spaces, verify,
-                         widgetui)
+                         resources, reports, scenario_uplift, smx, spaces,
+                         verify, widgetui)
 from aoe2_uplift.dataset import Dataset
 from aoe2_uplift.plan import Plan
 from aoe2_uplift.uplift import (UpliftContext, build, patch_additions,
@@ -711,6 +711,38 @@ def _cmd_uplift_scenarios(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_clean_smx(args: argparse.Namespace) -> int:
+    try:
+        report = smx.clean_smx_tree(
+            Path(args.source),
+            Path(args.out) if args.out else None,
+            palettes_dir=Path(args.palettes) if args.palettes else None,
+            alpha_cut=args.alpha_cut,
+            workers=args.workers,
+            dry_run=args.dry_run,
+            force=args.force,
+            preview_dir=Path(args.preview_dir) if args.preview_dir else None,
+            preview_limit=args.preview_limit,
+            report_out=Path(args.report_out) if args.report_out else None,
+            hardlink_other=args.hardlink,
+        )
+    except (FileExistsError, FileNotFoundError, ValueError) as error:
+        print(f'error: {error}', file=sys.stderr)
+        return 3
+    print(report.summary())
+    if report.files:
+        print('\ntop modified files:')
+        for entry in report.files[:10]:
+            tot = entry['pixels_removed'] + entry['pixels_recolored']
+            print(
+                f'  {tot:8,d} px ({entry["pixels_removed"]:6,d} rem / '
+                f'{entry["pixels_recolored"]:6,d} unblend, '
+                f'{entry["frames_modified"]}/{entry["frames_total"]} fr)  '
+                f'{entry["file"]}'
+            )
+    return 0 if report.ok else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='aoe2-uplift',
@@ -956,6 +988,47 @@ def build_parser() -> argparse.ArgumentParser:
         '--no-read-back', action='store_true',
         help='skip re-parsing each written scenario/campaign to verify read-back')
     uplift_scen.set_defaults(func=_cmd_uplift_scenarios)
+
+    clean_smx = subparsers.add_parser(
+        'clean-smx',
+        help='remove and unblend stray chroma-key magenta fringe pixels in '
+             'AoE2:DE .smx sprites')
+    clean_smx.add_argument(
+        'source',
+        help='path to an .smx file or a graphics mod directory')
+    clean_smx.add_argument(
+        '-o', '--out',
+        help='output .smx file or directory (required unless --dry-run)')
+    clean_smx.add_argument(
+        '--palettes',
+        help='path to AoE2:DE resources/_common/palettes directory '
+             '(defaults to auto-discovered game install)')
+    clean_smx.add_argument(
+        '--alpha-cut', type=float, default=smx.DEFAULT_ALPHA_CUT,
+        help='alpha threshold below which magenta fringe becomes transparent '
+             'instead of being unblended (default: 0.50)')
+    clean_smx.add_argument(
+        '--workers', type=int,
+        help='number of parallel worker processes (default: up to 12 CPU cores)')
+    clean_smx.add_argument(
+        '--dry-run', action='store_true',
+        help='scan and report without writing any files')
+    clean_smx.add_argument(
+        '-f', '--force', action='store_true',
+        help='replace an existing output file or directory')
+    clean_smx.add_argument(
+        '--hardlink', action='store_true',
+        help='hardlink non-SMX files instead of copying them')
+    clean_smx.add_argument(
+        '--preview-dir',
+        help='optional directory for before/after PNG previews of top modified sprites')
+    clean_smx.add_argument(
+        '--preview-limit', type=int, default=12,
+        help='maximum number of sprites to render into --preview-dir (default: 12)')
+    clean_smx.add_argument(
+        '--report-out',
+        help='optional path to write the JSON cleaning report')
+    clean_smx.set_defaults(func=_cmd_clean_smx)
     return parser
 
 
