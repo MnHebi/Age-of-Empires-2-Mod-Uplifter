@@ -43,7 +43,8 @@ from aoe2_uplift import (identity, jsondata, paths, refs, spaces, triage,  # noq
                          verify, widgetui as widgetui_mod)
 from aoe2_uplift.dataset import SIDE_DATA_FILES, Dataset, locate_data_dir  # noqa: E402
 from aoe2_uplift.uplift import (  # noqa: E402
-    _trainable, animation_references, graphic_files_by_name, introduced_by_patch,
+    NON_MAP_OBJECT_UNIT_TYPES, _target_has_civ_specific_graphics, _trainable,
+    animation_references, graphic_files_by_name, introduced_by_patch,
     map_object_ids, undrawable_animations)
 
 MODS = paths.local_mods_dir()
@@ -841,6 +842,47 @@ def main() -> int:
                        f'for them. Examples: '
                        + ', '.join(sorted({f'{name} ({len(fields)} field(s))'
                                            for name, fields in mod_owned})[:6]))
+
+        # Guard against non-map-object false positives (buildings, projectiles,
+        # or civ-specific architecture units) entering either `object_ids` or
+        # `map_object_adoption` in the build report. Regression class: RMS
+        # terrain constant `#const FOREST_OAK_BUSH 20` matched unit 20
+        # (`Barracks Age4`), grafting vanilla civ `i`'s barracks graphics onto
+        # RaW civ `i` across 31 playable civilizations.
+        target_unit_tables = [civ.units for civ in target.dat.civs]
+        unsafe_adopted: list[str] = []
+        adopted_slots = {
+            entry['destination_unit_id']
+            for entry in (ownership_entries or ())
+            if entry.get('final_owner_reason') == 'map_object_adoption'
+        }
+        gaia_units = built.dat.civs[0].units if built.dat.civs else []
+        for slot in sorted(set(object_ids) | adopted_slots):
+            unit = gaia_units[slot] if 0 <= slot < len(gaia_units) else None
+            if unit is None:
+                continue
+            reasons = []
+            if getattr(unit, 'type', None) in NON_MAP_OBJECT_UNIT_TYPES:
+                reasons.append(f'type={unit.type}')
+            if _target_has_civ_specific_graphics(target_unit_tables, slot):
+                reasons.append('civ-specific target graphics')
+            if slot == 0:
+                reasons.append('sentinel slot 0')
+            if reasons:
+                source_tag = ('adopted' if slot in adopted_slots
+                              else 'in object_ids')
+                unsafe_adopted.append(
+                    f'unit {slot} {unit.name!r} ({source_tag}: '
+                    + ', '.join(reasons) + ')'
+                )
+        gate.check(
+            'dat/map-objects/safety',
+            'PASS' if not unsafe_adopted else 'FAIL',
+            '0 buildings/projectiles/civ-specific units in map-object adoption'
+            if not unsafe_adopted else
+            f'{len(unsafe_adopted)} non-map-object unit(s) reached map-object '
+            f'adoption: ' + '; '.join(unsafe_adopted[:6]),
+        )
 
     # Gate F does not close because inherited records now take current-game
     # records: every unit that keeps a mod-authored record still names its

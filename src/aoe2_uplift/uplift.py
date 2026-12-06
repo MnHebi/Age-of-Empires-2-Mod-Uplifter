@@ -1672,11 +1672,17 @@ def map_object_ids(data_dir: Path | str) -> frozenset[int]:
     the set is what the maps actually address rather than a guess from unit
     classes - which would also drag in predators and heroes the mod has every
     right to have changed.
+
+    Only object constants are returned: terrain constants (`FOREST_OAK_BUSH 20`,
+    `FOREST_BUSH 89`), resource/attribute constants (`AMOUNT_WORKSHOP_TRICKLE_*`),
+    and the RMS "nothing" sentinel `0` (`WILD_ANIMAL 0`) live in different
+    namespaces and must never be mistaken for unit ids.
     """
     folder = (Path(data_dir).parent / 'drs' / 'gamedata_x2')
     if not folder.is_dir():
         return frozenset()
-    found: set[int] = set()
+    consts: dict[str, set[int]] = {}
+    terrain_names: set[str] = set()
     for path in folder.rglob('*'):
         if not path.is_file() or path.suffix.lower() not in ('.rms', '.inc'):
             continue
@@ -1684,22 +1690,82 @@ def map_object_ids(data_dir: Path | str) -> frozenset[int]:
             text = path.read_text(encoding='utf-8', errors='replace')
         except OSError:  # pragma: no cover - unreadable script is not a rule
             continue
-        for label, value in RMS_OBJECT_CONSTANT.findall(text):
+        cleaned = RMS_BLOCK_COMMENT.sub(' ', text)
+        for match in RMS_TERRAIN_OPERAND.finditer(cleaned):
+            terrain_names.add(match.group(1).upper())
+        for label, value in RMS_OBJECT_CONSTANT.findall(cleaned):
             upper = label.upper()
+            if upper.startswith(RMS_NON_OBJECT_PREFIXES):
+                continue
             if any(upper == word or upper.endswith('_' + word)
                    for word in RMS_OBJECT_WORDS):
-                found.add(int(value))
+                num = int(value)
+                if num > 0:
+                    consts.setdefault(upper, set()).add(num)
+    found: set[int] = set()
+    for label, values in consts.items():
+        if label in terrain_names:
+            continue
+        found.update(values)
     return frozenset(found)
 
 
+#: Block comments (`/* ... */`) stripped before scanning RMS constants.
+RMS_BLOCK_COMMENT = re.compile(r'/\*.*?\*/', re.DOTALL)
+
 #: `#const SHEEP 594` - the name/ id pairs the map scripts work in.
 RMS_OBJECT_CONSTANT = re.compile(r'#const\s+([A-Za-z_][A-Za-z0-9_]*)\s+(\d+)')
+
+#: RMS directives whose operand is a terrain id rather than a unit/object id.
+RMS_TERRAIN_OPERAND = re.compile(
+    r'\b(?:base_terrain|terrain_type|create_terrain|replace_terrain|'
+    r'terrain_to_place_on|beach_terrain|terrain_cost|terrain_size)\s+'
+    r'([A-Za-z_][A-Za-z0-9_]*)\b'
+)
+
+#: `#const` prefixes belonging to non-unit RMS namespaces (terrains, resources,
+#: attributes, strings, civilizations, color/weather presets).
+RMS_NON_OBJECT_PREFIXES = (
+    'AMOUNT_', 'ATTR_', 'FOREST_', 'TERRAIN_', 'BEACH_', 'WATER_', 'SHALLOWS_',
+    'GRASS_', 'DIRT_', 'SNOW_', 'ROAD_', 'UNDERBRUSH_', 'FARMLAND_',
+    'PASTURE_', 'POWDER_', 'PLACEHOLDER_TERRAIN_', 'STRING_', 'CIVILISATION_',
+    'CC_', 'WD_', 'MAP_',
+)
 
 #: The constant names that name an object rather than a tuning number.
 RMS_OBJECT_WORDS = ('SHEEP', 'BOAR', 'FORAGE', 'BERRY', 'DEER', 'GOAT', 'COW',
                     'LLAMA', 'TURKEY', 'HUNTABLE', 'HERDABLE', 'WILD_ANIMAL',
                     'GOLD', 'STONE', 'TREE', 'RELIC', 'FISH', 'BUSH', 'PLANT',
                     'MINE')
+
+#: Unit types that are never natural RMS map-placed Gaia objects:
+#: 60 = Projectile, 80 = Building (buildings carry civ-specific architecture
+#: graphics and balance that must never be overwritten from vanilla civ slots).
+NON_MAP_OBJECT_UNIT_TYPES = frozenset({60, 80})
+
+
+def _target_has_civ_specific_graphics(target_units: list[list],
+                                      index: int) -> bool:
+    """True when vanilla playable civilizations disagree on standing graphics.
+
+    When a mod ships its own civilization line-up, `target_units[civ_index]`
+    belongs to vanilla's civilization at that numeric slot, not the mod's. Any
+    unit whose vanilla standing graphic varies across playable civilizations
+    (such as architecture-specific buildings) cannot be copied by civ index.
+    """
+    graphics: set = set()
+    for civ_units in target_units[1:]:
+        if index >= len(civ_units):
+            continue
+        record = civ_units[index]
+        if record is None:
+            continue
+        standing = getattr(record, 'standing_graphic', None)
+        if standing is not None:
+            graphics.add(standing)
+            if len(graphics) > 1:
+                return True
+    return False
 
 
 def _adopt_map_object_records(dat: DatFile, target_units: list[list],
@@ -1727,8 +1793,11 @@ def _adopt_map_object_records(dat: DatFile, target_units: list[list],
     The rule is deliberately narrow, and it is the one the author asked for: a
     record is replaced only when the id is one the map scripts place *and* the
     patch still has a record of the same identity, so nothing that names this id
-    changes meaning. Everything the mod added - its own scenery, its own
-    animals, its own units - is left exactly as the mod had it.
+    changes meaning. Buildings (`type == 80`), projectiles (`type == 60`), and
+    any unit with civilization-varying graphics in the target dataset are never
+    adopted, so a false-positive RMS constant can never overwrite a mod's
+    architecture or combat records. Everything the mod added - its own scenery,
+    its own animals, its own units - is left exactly as the mod had it.
 
     Note that the herdables are trainable: the game gives `SHEEPG`, the cows,
     `GOAT` and `TURKYG` a Town Center train location. "Somebody can train it" is
@@ -1738,6 +1807,10 @@ def _adopt_map_object_records(dat: DatFile, target_units: list[list],
     for index in range(len(dat.civs[0].units)):
         current = dat.civs[0].units[index]
         if current is None or index not in object_ids:
+            continue
+        if getattr(current, 'type', None) in NON_MAP_OBJECT_UNIT_TYPES:
+            continue
+        if _target_has_civ_specific_graphics(target_units, index):
             continue
         key = identity.unit_key(current)
         records = []

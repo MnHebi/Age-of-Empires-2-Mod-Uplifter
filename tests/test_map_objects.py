@@ -9,6 +9,7 @@ campaigns (which place by scenario) unaffected.
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,11 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
 import aoe2_uplift  # noqa: E402,F401
-from aoe2_uplift.uplift import _adopt_map_object_records  # noqa: E402
+from aoe2_uplift.uplift import _adopt_map_object_records, map_object_ids  # noqa: E402
 
 
 def unit(name: str, kind: int = 70, hit_points: int = 7,
-         train_at: tuple[int, ...] = ()):
+         train_at: tuple[int, ...] = (), standing_graphic=None):
     creatable = None
     if train_at:
         creatable = SimpleNamespace(
@@ -29,7 +30,8 @@ def unit(name: str, kind: int = 70, hit_points: int = 7,
                                              hot_key_id=-1, train_time=0)
                              for location in train_at])
     return SimpleNamespace(name=name, type=kind, hit_points=hit_points,
-                           creatable=creatable)
+                           creatable=creatable,
+                           standing_graphic=standing_graphic)
 
 
 def build(unit_record, target_record, placed_by_map=True):
@@ -80,17 +82,79 @@ class MapObjectTest(unittest.TestCase):
         self.assertEqual(chosen.name, 'SHEEPG')
         self.assertEqual(adopted, [])
 
+    def test_buildings_and_projectiles_are_never_adopted_as_map_objects(self):
+        """A false-positive RMS id must never overwrite buildings or projectiles."""
+        for kind, name in ((80, 'Barracks Age4'), (60, 'BOLTX')):
+            mine = unit(name, kind=kind, hit_points=2100)
+            theirs = unit(name, kind=kind, hit_points=9999)
+            chosen, adopted = build(mine, theirs, placed_by_map=True)
+            self.assertEqual(chosen.hit_points, 2100)
+            self.assertEqual(adopted, [])
+
+    def test_civ_varying_target_graphics_block_map_object_adoption(self):
+        """Units whose vanilla graphics vary by civ index cannot be adopted."""
+        dat = SimpleNamespace(civs=[
+            SimpleNamespace(name='Gaia', units=[unit('CUSTOM', kind=70, standing_graphic=(10, -1))]),
+            SimpleNamespace(name='Germani', units=[unit('CUSTOM', kind=70, standing_graphic=(102, -1))]),
+            SimpleNamespace(name='Gauls', units=[unit('CUSTOM', kind=70, standing_graphic=(105, -1))]),
+        ])
+        target_units = [
+            [unit('CUSTOM', kind=70, standing_graphic=(10, -1))],
+            [unit('CUSTOM', kind=70, standing_graphic=(104, -1))],
+            [unit('CUSTOM', kind=70, standing_graphic=(108, -1))],
+        ]
+        adopted = _adopt_map_object_records(dat, target_units, frozenset({0}))
+        self.assertEqual(adopted, [])
+        self.assertEqual(dat.civs[1].units[0].standing_graphic, (102, -1))
+        self.assertEqual(dat.civs[2].units[0].standing_graphic, (105, -1))
+
+    def test_map_object_ids_excludes_terrains_resources_comments_and_zero(self):
+        """Non-object RMS constants must not collide with unit ids."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dat_dir = root / 'resources' / '_common' / 'dat'
+            rms_dir = root / 'resources' / '_common' / 'drs' / 'gamedata_x2'
+            dat_dir.mkdir(parents=True)
+            (rms_dir / 'includes').mkdir(parents=True)
+            (rms_dir / 'includes' / 'constants.inc').write_text(
+                '\n'.join([
+                    '#const WILD_ANIMAL 0 /* Nothing */',
+                    '#const FOREST_OAK_BUSH 20',
+                    '#const FOREST_BUSH 89',
+                    '#const CUSTOM_SHRUB_BUSH 77',
+                    '#const AMOUNT_WORKSHOP_TRICKLE_STONE 244',
+                    '#const AMOUNT_WORKSHOP_TRICKLE_GOLD 245',
+                    '/* #const FAKE_BERRY_BUSH 12 */',
+                    '#const BERRY_BUSH 59',
+                    '#const GOLD_MINE 66',
+                    '#const STONE_MINE 102',
+                    '#const SHEEP 594',
+                    '#const GOAT 1060',
+                ]),
+                encoding='utf-8',
+            )
+            (rms_dir / 'sample.rms').write_text(
+                'create_terrain CUSTOM_SHRUB_BUSH { land_percent 5 }\n'
+                'create_object BERRY_BUSH { number_of_objects 6 }\n',
+                encoding='utf-8',
+            )
+            found = map_object_ids(dat_dir)
+            self.assertEqual(found, frozenset({59, 66, 102, 594, 1060}))
+
     def test_the_object_ids_come_from_the_map_scripts(self):
         """`#const SHEEP 594` is where the rule's scope comes from."""
         from aoe2_uplift import paths
-        from aoe2_uplift.uplift import map_object_ids
         game_dat = paths.game_dat_dir()
         if not (game_dat.parent / 'drs' / 'gamedata_x2').is_dir():
             self.skipTest('AoE2:DE map scripts not found (set AOE2_GAME_DATA)')
         found = map_object_ids(game_dat)
-        self.assertIn(594, found)       # sheep
-        self.assertIn(48, found)        # boar
-        self.assertIn(59, found)        # forage bush
+        for real_id in (48, 59, 66, 102, 594, 1060):
+            self.assertIn(real_id, found)
+        # Non-object RMS constants that previously collided with real units:
+        # 0 (WILD_ANIMAL nothing), 20 (FOREST_OAK_BUSH -> Barracks Age4),
+        # 89 (FOREST_BUSH -> DWOLF), 244/245 (AMOUNT_WORKSHOP_TRICKLE_*).
+        for false_positive in (0, 20, 89, 244, 245):
+            self.assertNotIn(false_positive, found)
 
 
 if __name__ == '__main__':
