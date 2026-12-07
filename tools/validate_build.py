@@ -43,9 +43,10 @@ from aoe2_uplift import (identity, jsondata, paths, refs, spaces, triage,  # noq
                          verify, widgetui as widgetui_mod)
 from aoe2_uplift.dataset import SIDE_DATA_FILES, Dataset, locate_data_dir  # noqa: E402
 from aoe2_uplift.uplift import (  # noqa: E402
-    NON_MAP_OBJECT_UNIT_TYPES, _target_has_civ_specific_graphics, _trainable,
-    animation_references, graphic_files_by_name, introduced_by_patch,
-    map_object_ids, undrawable_animations)
+    CLASS_GARRISON_FIREPOWER, NON_MAP_OBJECT_UNIT_TYPES,
+    _target_has_civ_specific_graphics, _trainable, animation_references,
+    graphic_files_by_name, introduced_by_patch, map_object_ids,
+    parse_dat_version, undrawable_animations)
 
 MODS = paths.local_mods_dir()
 DEFAULT_MOD = MODS / 'raw-datamod-uplifted'
@@ -882,6 +883,116 @@ def main() -> int:
             if not unsafe_adopted else
             f'{len(unsafe_adopted)} non-map-object unit(s) reached map-object '
             f'adoption: ' + '; '.join(unsafe_adopted[:6]),
+        )
+
+    # VER 8.4+ moved garrison arrow calculations from hardcoded unit-class logic
+    # into `Type50.garrison_firepower`. Leaving pre-8.4 mod units at 0.0 causes
+    # all Town Centers (and extra garrison arrows on Towers/Castles/Docks) to
+    # stop firing when garrisoned.
+    built_ver = parse_dat_version(getattr(built.dat, 'version', None))
+    if built_ver is not None and built_ver >= (8, 4):
+        target_gf_by_slot: dict[int, tuple[tuple, float]] = {}
+        for civ in target.dat.civs:
+            for slot, unit in enumerate(civ.units):
+                if unit is None or slot in target_gf_by_slot:
+                    continue
+                t50 = getattr(unit, 'type_50', None)
+                if t50 is None:
+                    continue
+                gf = float(getattr(t50, 'garrison_firepower', 0.0) or 0.0)
+                if gf != 0.0:
+                    target_gf_by_slot[slot] = (identity.unit_key(unit), gf)
+        core_classes = frozenset({0, 4, 23, 36, 44})
+        zero_gf_slots: dict[int, str] = {}
+        for civ in built.dat.civs[1:]:
+            for slot, unit in enumerate(civ.units):
+                if unit is None or slot in zero_gf_slots:
+                    continue
+                t50 = getattr(unit, 'type_50', None)
+                if t50 is None:
+                    continue
+                gf = float(getattr(t50, 'garrison_firepower', 0.0) or 0.0)
+                if gf != 0.0:
+                    continue
+                target_info = target_gf_by_slot.get(slot)
+                if target_info is not None \
+                        and target_info[0] == identity.unit_key(unit):
+                    zero_gf_slots[slot] = (
+                        f'unit {slot} {unit.name!r} (target={target_info[1]})'
+                    )
+                elif getattr(unit, 'type', None) == 70 \
+                        and getattr(unit, 'class_', -1) in core_classes:
+                    zero_gf_slots[slot] = (
+                        f'unit {slot} {unit.name!r} (class={unit.class_})'
+                    )
+        gate.check(
+            'dat/garrison-firepower',
+            'PASS' if not zero_gf_slots else 'FAIL',
+            '0 garrison-firing units left at garrison_firepower=0.0'
+            if not zero_gf_slots else
+            f'{len(zero_gf_slots)} unit slot(s) have garrison_firepower=0.0 '
+            f'on VER >= 8.4 (Town Centers/Towers/Castles will not fire '
+            f'garrison arrows): '
+            + ', '.join(zero_gf_slots[s] for s in sorted(zero_gf_slots)[:6]),
+        )
+
+        # VER 8.x moved transform parameters for action_type=125 (Unpack &
+        # Attack) and 132/136 (Pickup/Drop Relic) out of hardcoded engine logic
+        # into the Task rows. Leaving pre-8.4 placeholders (`unit_id=-1` /
+        # `work_value_1=0.0`) breaks packed siege unpacking and relic transform
+        # semantics on modern AoE2:DE.
+        target_relic_tasks: dict[int, tuple[tuple, dict[tuple[int, int], float]]] = {}
+        for civ in target.dat.civs:
+            for slot, unit in enumerate(civ.units):
+                if unit is None or slot in target_relic_tasks:
+                    continue
+                bird = getattr(unit, 'bird', None)
+                if bird is None or not bird.tasks:
+                    continue
+                spec = {
+                    (t.action_type, t.unit_id): float(t.work_value_1)
+                    for t in bird.tasks
+                    if t.action_type in (132, 136) and float(t.work_value_1) > 0.0
+                }
+                if spec:
+                    target_relic_tasks[slot] = (identity.unit_key(unit), spec)
+        stale_transform_slots: dict[int, str] = {}
+        for civ in built.dat.civs[1:]:
+            for slot, unit in enumerate(civ.units):
+                if unit is None or slot in stale_transform_slots:
+                    continue
+                bird = getattr(unit, 'bird', None)
+                if bird is None or not bird.tasks:
+                    continue
+                building = getattr(unit, 'building', None)
+                tf = getattr(building, 'transform_unit', -1) if building is not None else -1
+                for t in bird.tasks:
+                    if t.action_type == 125 and tf >= 0:
+                        if t.unit_id < 0 or float(t.work_value_1) <= 0.0:
+                            stale_transform_slots[slot] = (
+                                f'unit {slot} {unit.name!r} (act=125 '
+                                f'unit_id={t.unit_id} wv1={t.work_value_1} tf={tf})'
+                            )
+                            break
+                    elif t.action_type in (132, 136) and float(t.work_value_1) == 0.0:
+                        target_relic = target_relic_tasks.get(slot)
+                        if (target_relic is not None
+                                and target_relic[0] == identity.unit_key(unit)
+                                and (t.action_type, t.unit_id) in target_relic[1]):
+                            stale_transform_slots[slot] = (
+                                f'unit {slot} {unit.name!r} (act={t.action_type} '
+                                f'wv1=0.0 target={target_relic[1][(t.action_type, t.unit_id)]})'
+                            )
+                            break
+        gate.check(
+            'dat/transform-tasks',
+            'PASS' if not stale_transform_slots else 'FAIL',
+            '0 packed-siege/relic transform tasks left at pre-8.4 placeholders'
+            if not stale_transform_slots else
+            f'{len(stale_transform_slots)} unit slot(s) have stale VER < 8.4 '
+            f'transform task placeholders: '
+            + ', '.join(stale_transform_slots[s]
+                        for s in sorted(stale_transform_slots)[:6]),
         )
 
     # Gate F does not close because inherited records now take current-game

@@ -97,6 +97,15 @@ class UpliftReport:
     #: normalised to row `0` (All) to prevent AoE2:DE out-of-bounds reads on
     #: `terrain_restrictions[-1]` (measured at `AoE2DE_s+0x14eb06c`).
     negative_restrictions_normalised: list[dict] = field(default_factory=list)
+    #: Pre-VER-8.4 mod-owned units whose `Type50.garrison_firepower` (introduced
+    #: in VER 8.4) was populated from the matching target record or pre-8.4
+    #: class defaults so garrisoned Town Centers, Towers, Castles and Docks
+    #: fire arrows as intended.
+    garrison_firepower_populated: dict = field(default_factory=dict)
+    #: Pre-VER-8.4 transform tasks (`action_type=125` Unpack & Attack on packed
+    #: siege units, `132`/`136` Pickup/Drop Relic on Monks) whose VER 8.x
+    #: target-unit and work-value fields were migrated from legacy placeholders.
+    transform_tasks_migrated: dict = field(default_factory=dict)
     #: Behaviour given to the carried RaW terrains in every restriction row:
     #: the source value for rows the mod has a counterpart for, the manifest's
     #: calibrated proxy or composite policy for rows only the patch has.
@@ -141,6 +150,13 @@ class UpliftReport:
             lines.append(
                 f'negative terrain restrictions normalised to 0 (All): '
                 f'{len(self.negative_restrictions_normalised)} slot(s)')
+        if self.garrison_firepower_populated.get('records'):
+            gf = self.garrison_firepower_populated
+            lines.append(
+                f'garrison_firepower populated (VER <8.4 -> >=8.4): '
+                f'{gf["units"]} unit slot(s) ({gf["records"]} records; '
+                f'{gf["from_target"]} from target, '
+                f'{gf["from_class_default"]} from class defaults)')
         if self.worker_tasks_inherited.get('rows'):
             inherited = self.worker_tasks_inherited
             lines.append(
@@ -896,9 +912,14 @@ def build(context: UpliftContext, plan: Plan, *,
             dat, context.source.dat, translation, generated_rows)
     if (terrain_migration != 'off-for-historical-reproduction'
             and restriction_ownership != 'historical-equality-reproduction'):
+        raw_owned = raw_owned_records(report.unit_ownership)
         report.negative_restrictions_normalised = (
-            normalise_negative_restrictions(
-                dat, raw_owned_records(report.unit_ownership))
+            normalise_negative_restrictions(dat, raw_owned)
+        )
+        report.garrison_firepower_populated = populate_garrison_firepower(
+            dat, target_units,
+            source_version=getattr(context.source.dat, 'version', None),
+            raw_owned=raw_owned,
         )
     # A civilization that came from the mod is a root, but the unit table it
     # carries is not: those tables are the patch's own with the mod's entries
@@ -913,6 +934,13 @@ def build(context: UpliftContext, plan: Plan, *,
                                                      current_strings,
                                                      resolved_strings)
     report.self_index_fixed = _enforce_self_index(dat)
+    if (terrain_migration != 'off-for-historical-reproduction'
+            and restriction_ownership != 'historical-equality-reproduction'):
+        report.transform_tasks_migrated = migrate_transform_tasks(
+            dat, target_units,
+            source_version=getattr(context.source.dat, 'version', None),
+            raw_owned=raw_owned_records(report.unit_ownership),
+        )
     if plan.neutralise_foreign_civ_refs:
         report.civ_refs_neutralised = _neutralise_foreign_civ_refs(
             dat, resolved.get('tech'), report.outcomes.get('tech'),
@@ -1766,6 +1794,338 @@ def _target_has_civ_specific_graphics(target_units: list[list],
             if len(graphics) > 1:
                 return True
     return False
+
+
+#: Pre-VER-8.4 AoE2:DE class-based garrison firepower rules that VER 8.4 moved
+#: into `Type50.garrison_firepower` (verified against vanilla VER 8.9: 100% of
+#: classes 0, 4, 23, 36, 44 carry these exact values with 0 cross-civ variance).
+#: Negative values are flat DPS contributions (`-2.5` = 1 TC arrow / 0.5 Tower
+#: arrow per villager; `-1.0` = fishing ship Dock garrison); positive values
+#: multiply the garrisoned unit's own DPS (`1.0` for ranged classes).
+CLASS_GARRISON_FIREPOWER: dict[int, float] = {
+    0: 1.0,    # Archer
+    4: -2.5,   # Civilian / Villager
+    21: -1.0,  # Fishing Ship
+    23: 1.0,   # Conquistador
+    36: 1.0,   # Cavalry Archer
+    44: 1.0,   # Hand Cannoneer / Slinger
+}
+
+
+def parse_dat_version(value: object) -> tuple[int, ...] | None:
+    """Parse a DAT version string/enum (`'VER 8.9'`) into a numeric tuple."""
+    if value is None:
+        return None
+    raw = getattr(value, 'value', value)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.upper().startswith('VER '):
+        text = text[4:].strip()
+    parts = text.split('.')
+    try:
+        return tuple(int(part) for part in parts)
+    except ValueError:
+        return None
+
+
+def populate_garrison_firepower(
+        dat: DatFile,
+        target_units: list[list],
+        *,
+        source_version: object,
+        raw_owned: set[tuple[int, int]] | None = None,
+) -> dict:
+    """Populate `Type50.garrison_firepower` when uplifting pre-VER-8.4 DATs.
+
+    AoE2:DE VER 8.4 replaced hardcoded class-based garrison arrow calculations
+    with the data-driven `Type50.garrison_firepower` float. When a VER 7.8
+    source DAT is parsed and written out as VER 8.9, every mod-owned unit
+    defaults to `0.0`, leaving all Town Centers (and extra garrison arrows on
+    Towers, Castles, and Docks) completely unable to fire when garrisoned.
+
+    Two-tier deterministic migration (runs only when source < VER 8.4 and
+    target >= VER 8.4, so mods authored on VER 8.4+ keep their explicit values):
+    1. If the target dataset has a same-identity unit at the same destination
+       slot with non-zero `garrison_firepower`, inherit that value (covering
+       all inherited Villagers `-2.5`, Archers/Cav Archers/Slingers `1.0` and
+       special multipliers, Fishing Ships `-1.0`, and Projectiles `0.8`).
+    2. Otherwise, for mod-added Combat (`type == 70`) units in the pre-8.4
+       garrison-firing classes (`CLASS_GARRISON_FIREPOWER`), assign the exact
+       pre-8.4 engine class value.
+    """
+    src_ver = parse_dat_version(source_version)
+    dst_ver = parse_dat_version(getattr(dat, 'version', None))
+    if src_ver is None or dst_ver is None or src_ver >= (8, 4) or dst_ver < (8, 4):
+        return {'units': 0, 'records': 0, 'from_target': 0,
+                'from_class_default': 0, 'examples': []}
+
+    # Target `garrison_firepower` has 0 cross-civ variance in vanilla VER 8.9;
+    # look up the canonical target record at each destination slot once.
+    target_by_slot: dict[int, tuple[tuple, float]] = {}
+    max_slot = max((len(civ_units) for civ_units in target_units), default=0)
+    for slot in range(max_slot):
+        for civ_units in target_units:
+            if slot >= len(civ_units):
+                continue
+            record = civ_units[slot]
+            if record is None or getattr(record, 'type_50', None) is None:
+                continue
+            gf = float(getattr(record.type_50, 'garrison_firepower', 0.0) or 0.0)
+            if gf != 0.0:
+                target_by_slot[slot] = (identity.unit_key(record), gf)
+                break
+
+    records = 0
+    from_target_slots: set[int] = set()
+    from_class_slots: set[int] = set()
+    examples: list[dict] = []
+    seen_example_slots: set[int] = set()
+
+    for civ_index, civ in enumerate(dat.civs):
+        for slot, unit in enumerate(civ.units):
+            if unit is None:
+                continue
+            if raw_owned is not None and (civ_index, slot) not in raw_owned:
+                continue
+            type_50 = getattr(unit, 'type_50', None)
+            if type_50 is None:
+                continue
+            current_gf = float(getattr(type_50, 'garrison_firepower', 0.0) or 0.0)
+            if current_gf != 0.0:
+                continue
+
+            chosen: float | None = None
+            source_kind: str | None = None
+            target_info = target_by_slot.get(slot)
+            if target_info is not None \
+                    and target_info[0] == identity.unit_key(unit):
+                chosen = target_info[1]
+                source_kind = 'target'
+            elif getattr(unit, 'type', None) == 70:
+                cls_val = CLASS_GARRISON_FIREPOWER.get(getattr(unit, 'class_', -1))
+                if cls_val is not None:
+                    chosen = cls_val
+                    source_kind = 'class_default'
+
+            if chosen is None:
+                continue
+            type_50.garrison_firepower = chosen
+            records += 1
+            if source_kind == 'target':
+                from_target_slots.add(slot)
+            else:
+                from_class_slots.add(slot)
+            if slot not in seen_example_slots and len(examples) < 30:
+                seen_example_slots.add(slot)
+                examples.append({
+                    'unit_id': slot,
+                    'name': getattr(unit, 'name', ''),
+                    'type': getattr(unit, 'type', None),
+                    'class': getattr(unit, 'class_', None),
+                    'garrison_firepower': chosen,
+                    'source': source_kind,
+                })
+
+    return {
+        'units': len(from_target_slots | from_class_slots),
+        'records': records,
+        'from_target': len(from_target_slots),
+        'from_class_default': len(from_class_slots),
+        'examples': examples,
+    }
+
+
+#: Action types whose target unit / work values were hardcoded in pre-VER-8.4
+#: engines (leaving `-1` / `0.0` in VER 7.8 DATs) and became explicit task
+#: fields in modern VER 8.x datasets.
+ACTION_UNPACK_ATTACK = 125
+ACTION_PICKUP_RELIC = 132
+ACTION_DROP_RELIC = 136
+
+#: Default VER 8.x parameters for `action_type=125` (Unpack & Attack) when a
+#: mod-added packed siege unit has no matching vanilla target slot.
+DEFAULT_UNPACK_WORK_VALUE_1 = 50.0
+DEFAULT_UNPACK_WORK_VALUE_2 = 1.0
+DEFAULT_UNPACK_GATHER_TYPE = 1
+
+
+def migrate_transform_tasks(dat: DatFile,
+                            target_units: list[list],
+                            *,
+                            source_version: str | None,
+                            raw_owned: frozenset | None = None) -> dict:
+    """Populate modern VER 8.x fields on legacy VER < 8.4 transform tasks.
+
+    Measured between vanilla Pre-Chronicles (`VER 7.8`) and current AoE2:DE
+    (`VER 8.9`), the engine stopped hardcoding transform parameters for three
+    task types and moved them into the `Task` rows:
+
+    * `action_type=125` (Unpack & Attack on packed siege units: `331 PTREB`,
+      `479 PMANG`, `729 HGOSP`, `730 HBNBP`, `1691 PTREB`): `unit_id` moved
+      from `-1` to `building.transform_unit`, `work_value_1` from `0.0` to
+      `50.0`, `work_value_2` from `0.0` to `1.0`, and `gather_type` from `0`
+      to `1`.
+    * `action_type=132` (Pickup Relic on `125 MONKX`) and `action_type=136`
+      (Drop Relic on `286 RMONK`): `work_value_1` moved from `0.0` to the
+      partner monk unit ID (`286.0` / `125.0`).
+
+    Must run *after* reference remapping and `_enforce_self_index` so that
+    `building.transform_unit` already holds the final destination unit ID.
+    Only updates rows that still hold the legacy placeholder values (`-1`/`0.0`)
+    on RaW-owned records; explicitly configured mod rows and target-owned
+    records are never modified.
+    """
+    src_ver = parse_dat_version(source_version)
+    dst_ver = parse_dat_version(getattr(dat, 'version', None))
+    if src_ver is None or dst_ver is None or src_ver >= (8, 4) or dst_ver < (8, 4):
+        return {'units': 0, 'records': 0, 'unpack_tasks': 0,
+                'relic_tasks': 0, 'examples': []}
+
+    # Index target's canonical VER 8.x transform tasks by destination slot.
+    target_unpack_by_slot: dict[int, tuple[tuple, tuple[int, float, float, int]]] = {}
+    target_relic_by_slot: dict[int, tuple[tuple, dict[tuple[int, int], tuple[float, tuple]]]] = {}
+    target_key_by_slot: dict[int, tuple] = {}
+    max_slot = max((len(civ_units) for civ_units in target_units), default=0)
+    for slot in range(max_slot):
+        for civ_units in target_units:
+            if slot >= len(civ_units) or civ_units[slot] is None:
+                continue
+            target_key_by_slot[slot] = identity.unit_key(civ_units[slot])
+            break
+    for slot in range(max_slot):
+        for civ_units in target_units:
+            if slot >= len(civ_units):
+                continue
+            record = civ_units[slot]
+            if record is None or getattr(record, 'bird', None) is None:
+                continue
+            tasks = record.bird.tasks or []
+            u_key = identity.unit_key(record)
+            for task in tasks:
+                if (task.action_type == ACTION_UNPACK_ATTACK
+                        and task.unit_id >= 0 and task.work_value_1 > 0.0
+                        and slot not in target_unpack_by_slot):
+                    target_unpack_by_slot[slot] = (
+                        u_key,
+                        (task.unit_id, float(task.work_value_1),
+                         float(task.work_value_2), int(task.gather_type)),
+                    )
+                elif (task.action_type in (ACTION_PICKUP_RELIC, ACTION_DROP_RELIC)
+                        and task.work_value_1 > 0.0):
+                    dest_uid = int(task.work_value_1)
+                    dest_key = target_key_by_slot.get(dest_uid)
+                    if dest_key is None:
+                        continue
+                    entry = target_relic_by_slot.get(slot)
+                    if entry is None:
+                        target_relic_by_slot[slot] = (u_key, {})
+                        entry = target_relic_by_slot[slot]
+                    entry[1].setdefault(
+                        (task.action_type, task.unit_id),
+                        (float(task.work_value_1), dest_key),
+                    )
+            if slot in target_unpack_by_slot or slot in target_relic_by_slot:
+                break
+
+    unpack_records = 0
+    relic_records = 0
+    touched_slots: set[int] = set()
+    examples: list[dict] = []
+    seen_example_keys: set[tuple[int, int]] = set()
+
+    for civ_index, civ in enumerate(dat.civs):
+        for slot, unit in enumerate(civ.units):
+            if unit is None:
+                continue
+            if raw_owned is not None and (civ_index, slot) not in raw_owned:
+                continue
+            bird = getattr(unit, 'bird', None)
+            if bird is None or not bird.tasks:
+                continue
+            u_key = identity.unit_key(unit)
+            building = getattr(unit, 'building', None)
+            tf = getattr(building, 'transform_unit', -1) if building is not None else -1
+
+            for task in bird.tasks:
+                if (task.action_type == ACTION_UNPACK_ATTACK
+                        and task.unit_id == -1
+                        and float(task.work_value_1) == 0.0
+                        and float(task.work_value_2) == 0.0
+                        and int(task.gather_type) == 0):
+                    chosen: tuple[int, float, float, int] | None = None
+                    source_kind: str | None = None
+                    target_info = target_unpack_by_slot.get(slot)
+                    if (target_info is not None and target_info[0] == u_key):
+                        t_uid, t_wv1, t_wv2, t_gt = target_info[1]
+                        if ((tf < 0 or t_uid == tf)
+                                and 0 <= t_uid < len(civ.units)
+                                and civ.units[t_uid] is not None):
+                            chosen = (t_uid, t_wv1, t_wv2, t_gt)
+                            source_kind = 'target'
+                    if (chosen is None and 0 <= tf < len(civ.units)
+                            and civ.units[tf] is not None):
+                        chosen = (
+                            tf,
+                            DEFAULT_UNPACK_WORK_VALUE_1,
+                            DEFAULT_UNPACK_WORK_VALUE_2,
+                            DEFAULT_UNPACK_GATHER_TYPE,
+                        )
+                        source_kind = 'transform_unit'
+                    if chosen is None:
+                        continue
+                    task.unit_id, task.work_value_1, task.work_value_2, task.gather_type = chosen
+                    unpack_records += 1
+                    touched_slots.add(slot)
+                    ex_key = (slot, task.action_type)
+                    if ex_key not in seen_example_keys and len(examples) < 30:
+                        seen_example_keys.add(ex_key)
+                        examples.append({
+                            'unit_id': slot,
+                            'name': getattr(unit, 'name', ''),
+                            'action_type': task.action_type,
+                            'target_unit_id': chosen[0],
+                            'work_value_1': chosen[1],
+                            'work_value_2': chosen[2],
+                            'gather_type': chosen[3],
+                            'source': source_kind,
+                        })
+                elif (task.action_type in (ACTION_PICKUP_RELIC, ACTION_DROP_RELIC)
+                        and float(task.work_value_1) == 0.0):
+                    target_relic = target_relic_by_slot.get(slot)
+                    if target_relic is None or target_relic[0] != u_key:
+                        continue
+                    spec = target_relic[1].get((task.action_type, task.unit_id))
+                    if spec is None:
+                        continue
+                    t_wv1, dest_key = spec
+                    dest_uid = int(t_wv1)
+                    if not (0 <= dest_uid < len(civ.units)):
+                        continue
+                    dest_unit = civ.units[dest_uid]
+                    if dest_unit is None or identity.unit_key(dest_unit) != dest_key:
+                        continue
+                    task.work_value_1 = t_wv1
+                    relic_records += 1
+                    touched_slots.add(slot)
+                    ex_key = (slot, task.action_type)
+                    if ex_key not in seen_example_keys and len(examples) < 30:
+                        seen_example_keys.add(ex_key)
+                        examples.append({
+                            'unit_id': slot,
+                            'name': getattr(unit, 'name', ''),
+                            'action_type': task.action_type,
+                            'work_value_1': t_wv1,
+                            'source': 'target',
+                        })
+
+    return {
+        'units': len(touched_slots),
+        'records': unpack_records + relic_records,
+        'unpack_tasks': unpack_records,
+        'relic_tasks': relic_records,
+        'examples': examples,
+    }
 
 
 def _adopt_map_object_records(dat: DatFile, target_units: list[list],

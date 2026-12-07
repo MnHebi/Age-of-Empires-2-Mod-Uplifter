@@ -225,6 +225,10 @@ def _cmd_apply(args: argparse.Namespace) -> int:
                 report.restriction_references_resolved,
             'negative_restrictions_normalised':
                 report.negative_restrictions_normalised,
+            'garrison_firepower_populated':
+                report.garrison_firepower_populated,
+            'transform_tasks_migrated':
+                report.transform_tasks_migrated,
             'unit_ownership': report.unit_ownership,
             'terrain_migration': report.terrain_migration,
             'restriction_ownership': report.restriction_ownership,
